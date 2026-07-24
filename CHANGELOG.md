@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `--mode batch` to download a single date's close (default today) for multiple tickers from `--tickers` (comma separated) or `--tickers-file`, writing one combined `Ticker,Date,Close` CSV.
+
 ## [0.0.1] - 2026-07-01
 
 ### Added

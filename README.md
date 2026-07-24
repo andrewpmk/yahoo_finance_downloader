@@ -23,6 +23,15 @@ Optional date range and output path:
 python download_month_end_close.py XTSE:ZUAG.F --start 2024-01-01 --end 2024-12-31 --output zuag-f_month_end_close.csv
 ```
 
+Multiple tickers for a single date (defaults to today, writes one combined CSV with `Ticker,Date,Close`):
+
+```bash
+python download_trading_closes.py --mode batch --tickers "VTI,SCHD,XTSE:VAB"
+python download_trading_closes.py --mode batch --tickers-file tickers.txt --date 2024-06-28
+```
+
+`--tickers-file` takes one ticker (or comma separated tickers) per line; blank lines and `#` comments are ignored. If a ticker fails to download, a warning is printed and the rest of the batch continues.
+
 ## Exchange Mapping
 
 - `ARCX`, `BATS`, `XNYS`, `XNAS`: use the bare symbol with Yahoo Finance.

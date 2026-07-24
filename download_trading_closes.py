@@ -5,6 +5,7 @@ Modes supported:
   - month-end: last trading day of each month
   - all: every trading day
   - date: only a specific day (use --date YYYY-MM-DD or --date most_recent)
+  - batch: a single date's close for multiple tickers (use --tickers or --tickers-file)
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import sys
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -68,28 +70,88 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download trading-day close prices for a ticker from Yahoo Finance."
     )
-    parser.add_argument("ticker", help="Ticker like VTI or XTSE:VAB or VAB.TO")
+    parser.add_argument(
+        "ticker", nargs="?", help="Ticker like VTI or XTSE:VAB or VAB.TO. Not used with --mode batch."
+    )
     parser.add_argument("--exchange", help="Optional exchange code such as XTSE or LON")
     parser.add_argument("--start", help="Start date YYYY-MM-DD")
     parser.add_argument("--end", help="End date YYYY-MM-DD")
     parser.add_argument("--output", type=Path, help="Output CSV path")
     parser.add_argument(
         "--mode",
-        choices=["month-end", "all", "date"],
+        choices=["month-end", "all", "date", "batch"],
         default="month-end",
-        help="Mode: month-end (default), all, or date",
+        help="Mode: month-end (default), all, date, or batch",
     )
     parser.add_argument(
         "--date",
-        help="Used with --mode date. Use YYYY-MM-DD or 'most_recent' (default).",
+        help=(
+            "Used with --mode date or --mode batch. Use YYYY-MM-DD, or 'most_recent' "
+            "(default for --mode date). Defaults to today for --mode batch."
+        ),
         default="most_recent",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--tickers",
+        help="Used with --mode batch. Comma separated list of tickers, e.g. 'VTI,VAB,SCHD'.",
+    )
+    parser.add_argument(
+        "--tickers-file",
+        type=Path,
+        help=(
+            "Used with --mode batch. Path to a file with one ticker (or comma "
+            "separated tickers) per line. Blank lines and '#' comments are ignored."
+        ),
+    )
+    args = parser.parse_args()
+
+    if args.mode == "batch":
+        if args.ticker:
+            parser.error("do not pass a positional ticker with --mode batch; use --tickers or --tickers-file")
+        if not args.tickers and not args.tickers_file:
+            parser.error("--mode batch requires --tickers or --tickers-file")
+    else:
+        if not args.ticker:
+            parser.error("ticker is required unless --mode batch")
+        if args.tickers or args.tickers_file:
+            parser.error("--tickers/--tickers-file are only used with --mode batch")
+
+    return args
 
 
 def default_output_path(ticker: str, mode: str) -> Path:
     normalized = ticker.strip().lower().replace("/", "_")
     return Path(f"{normalized}_{mode}_close.csv")
+
+
+def default_batch_output_path(target_date: str) -> Path:
+    return Path(f"batch_{target_date}_close.csv")
+
+
+def parse_ticker_list(tickers_arg: str | None, tickers_file: Path | None) -> list[str]:
+    raw_entries: list[str] = []
+
+    if tickers_arg:
+        raw_entries.extend(tickers_arg.split(","))
+
+    if tickers_file:
+        for line in tickers_file.read_text(encoding="utf-8").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                raw_entries.extend(line.split(","))
+
+    tickers = [entry.strip() for entry in raw_entries if entry.strip()]
+    if not tickers:
+        raise RuntimeError("No tickers provided. Use --tickers or --tickers-file.")
+
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for ticker in tickers:
+        key = ticker.upper()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(ticker)
+    return deduped
 
 
 def split_exchange_and_ticker(raw_ticker: str, exchange: str | None) -> tuple[str | None, str]:
@@ -196,6 +258,27 @@ def download_closes(
     return rows
 
 
+def download_batch_closes(
+    tickers: list[str], exchange: str | None, target_date: str
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    target_ts = pd.to_datetime(target_date)
+    start = (target_ts - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+    end = (target_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    rows: list[tuple[str, str, str]] = []
+    errors: list[str] = []
+
+    for raw_ticker in tickers:
+        try:
+            yahoo_symbol = normalize_yahoo_symbol(raw_ticker, exchange)
+            (date_str, close_str), = download_closes(yahoo_symbol, start, end, "date", target_date)
+            rows.append((yahoo_symbol, date_str, close_str))
+        except Exception as exc:
+            errors.append(f"{raw_ticker}: {exc}")
+
+    return rows, errors
+
+
 def write_rows(output_path: Path, rows: list[tuple[str, str]]) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="", encoding="utf-8") as handle:
@@ -204,8 +287,35 @@ def write_rows(output_path: Path, rows: list[tuple[str, str]]) -> None:
         writer.writerows(rows)
 
 
+def write_batch_rows(output_path: Path, rows: list[tuple[str, str, str]]) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["Ticker", "Date", "Close"])
+        writer.writerows(rows)
+
+
 def main() -> int:
     args = parse_args()
+
+    if args.mode == "batch":
+        target_date = args.date if args.date and args.date != "most_recent" else date.today().isoformat()
+
+        try:
+            tickers = parse_ticker_list(args.tickers, args.tickers_file)
+            rows, errors = download_batch_closes(tickers, args.exchange, target_date)
+            if not rows:
+                raise RuntimeError("No close prices retrieved for any ticker.")
+            output_path = args.output or default_batch_output_path(target_date)
+            write_batch_rows(output_path, rows)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        for error in errors:
+            print(f"Warning: {error}", file=sys.stderr)
+        print(f"Wrote {len(rows)} of {len(tickers)} rows for {target_date} to {output_path}")
+        return 0
 
     try:
         yahoo_symbol = normalize_yahoo_symbol(args.ticker, args.exchange)
